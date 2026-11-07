@@ -29,7 +29,7 @@ class RLS:
         eps = self.eps
 
         ### ap_fixed typing ###
-        int16_t = ap_fixed(14,2, mode="AP_RND_CONV", overflow="AP_SAT")
+        int16_t = ap_fixed(16,1, mode="AP_RND_CONV", overflow="AP_SAT")
         sc16_t = ap_complex(template=int16_t)
 
         # weight vector bits
@@ -38,23 +38,31 @@ class RLS:
         weight_cplx = ap_complex(template=weight_t)
 
         # P inverse covariance matrix
-        P_frac_bits = 24; P_int_bits = 8
+        P_frac_bits = 24; P_int_bits = 16
         P_mat_t = ap_fixed(P_frac_bits+P_int_bits,P_int_bits, mode="AP_RND_CONV")
         P_mat_cplx = ap_complex(template=P_mat_t)
 
         # forgetting factor mu
-        mu_t = ap_fixed(8, 2, mode="AP_RND_CONV")
-        #mu = ap_fixed(mu).typedef(mu_t)
+        mu_t = ap_fixed(16, 1, mode="AP_RND_CONV")
+        mu = ap_fixed(mu).typedef(mu_t)
 
         # error
         e_frac_bits = 20; e_int_bits = 4
         error_t = ap_fixed(e_frac_bits+e_int_bits, e_int_bits, mode="AP_RND_CONV")
         error_cplx = ap_complex(template=error_t)
 
+        # intermediate terms
+        denom_t = ap_fixed(P_frac_bits+P_int_bits, P_int_bits, mode="AP_RND_CONV")
+        denom_cplx = ap_complex(template=denom_t)
+        pi_t = ap_fixed(P_frac_bits+P_int_bits, P_int_bits, mode="AP_RND_CONV")
+        pi_cplx = ap_complex(template=pi_t)
+        k_t = ap_fixed(P_frac_bits+P_int_bits, P_int_bits, mode="AP_RND_CONV")
+        k_cplx = ap_complex(template=k_t)
+
 
         # normalize input
-        X = ap_complex(X_in / 2 ** 14).typedef(sc16_t)
-        d = ap_complex(d_in / 2 ** 14).typedef(sc16_t)
+        X = ap_complex(X_in / 2 ** 15).typedef(sc16_t)
+        d = ap_complex(d_in / 2 ** 15).typedef(sc16_t)
 
         # input dimensions of X
         N, L = np.shape(X)
@@ -80,20 +88,21 @@ class RLS:
 
         P = ap_complex(np.zeros((M, M), dtype=np.complex128)).typedef(P_mat_cplx)
         P[:,:] = ap_complex((10) * np.eye(M, dtype=np.complex128)).typedef(P_mat_cplx)
+        P_mat = np.zeros((np.shape(P),L),dtype=np.complex128)
 
         # For loop
         for i in range(0,L):
-
+            P_mat[:,:,i] = P.to_complex()
             # fifo buffer
             buffer[:, 1:] = buffer[:, :-1]
-            buffer[:, 0] = ap_complex(X[:, i]).typedef(sc16_t)
+            buffer[:, 0] = X[:, i]
 
             # vectorize buffer
             U = buffer.flatten(order="F").reshape(-1,1)
 
-            pi = P @ U  # Shape: (M, 1)
-            denom = mu + (H(U) @ pi).item().real
-            k = pi / denom  # Shape: (M, 1)
+            pi = ap_complex(P @ U).typedef(pi_cplx)  # Shape: (M, 1)
+            denom = ap_fixed(mu + (H(U) @ pi).item().real).typedef(denom_t)
+            k = ap_complex(pi / denom).typedef(k_cplx)  # Shape: (M, 1)
 
             # 4. Filter output and a priori estimation error
             y[i] = (H(W) @ U).item()  # Complex scalar
@@ -108,7 +117,7 @@ class RLS:
             # 7. Record current updated weights
             W_out[:, i] = W.squeeze()
 
-        return e.to_complex(), y.to_complex(), W_out.to_complex()
+        return e.to_complex(), y.to_complex(), W_out.to_complex(), P_mat
 
     def run(self, X: np.ndarray, d: np.ndarray):
         mu = self.mu
@@ -139,9 +148,14 @@ class RLS:
         P = np.zeros((M, M), dtype=np.complex128)
         P[:,:] = (1/reg_param) * np.eye(M, dtype=np.complex128)
 
+        P_mat = np.zeros((M,M,L), dtype=np.complex128)
+        pi_mat = np.zeros((M,1,L), dtype=np.complex128)
+        k_mat = np.zeros((M,1, L), dtype=np.complex128)
+        denom_mat = np.zeros((1, L), dtype=np.complex128)
+
         # For loop
         for i in range(0,L):
-
+            P_mat[:,:,i] = P
             # fifo buffer
             buffer[:, 1:] = buffer[:, :-1]
             buffer[:, 0] = X[:, i]
@@ -150,8 +164,11 @@ class RLS:
             U = buffer.flatten(order="F").reshape(-1,1)
 
             pi = P @ U  # Shape: (M, 1)
+            pi_mat[:,:,i] = pi
             denom = mu + (H(U) @ pi).item().real  # Complex scalar
+            denom_mat[:,i] = denom
             k = pi / denom  # Shape: (M, 1)
+            k_mat[:,:,i] = k
 
             # 4. Filter output and a priori estimation error
             y[i] = (H(W) @ U).item()  # Complex scalar
@@ -166,7 +183,7 @@ class RLS:
             # 7. Record current updated weights
             W_out[:, i] = W.squeeze()
 
-        return e, y, W_out
+        return e, y, W_out, (P_mat, pi_mat, k_mat, denom_mat)
 
 
 @dataclass
@@ -199,7 +216,10 @@ if __name__ == "__main__":
     x = (100.0 * (np.random.normal(size=N) + 1j * np.random.normal(size=N)))[np.newaxis, :]
     x_shift = 3 * np.exp(1j * 0.55 * np.pi) * x + 10*np.random.normal(size=N) + 1j * np.random.normal(size=N)
     x_shift_2 = 6 * np.exp(1j * -0.75 * np.pi) * x +10*np.random.normal(size=N) + 1j * np.random.normal(size=N)
-
+    scale_factor = np.max(np.abs(x_shift_2))
+    x = np.round(x)
+    x_shift = np.round(x_shift)
+    x_shift_2 = np.round(x_shift_2)
     X = np.vstack((x_shift, x_shift_2))
     R = X @ X.conj().T
     np.linalg.matrix_rank(R)
@@ -212,19 +232,63 @@ if __name__ == "__main__":
     # print(x)
     # print(np.round(x))
 
-    rls = RLS(mu=0.999, order=1)
+    mu = 0.999
+    rls = RLS(mu=mu, order=1)
 
-    e, y, W = rls.run_ap_fixed(X_in=X, d_in=x[0, :])
-    e = e*2**14
+    #e, y, W, P = rls.run_ap_fixed(X_in=X, d_in=x[0, :])
+    #e = e*2**15
+    e, y, W, (P_mat, pi_mat, k_mat, denom_mat) = rls.run(X=X/scale_factor, d=x[0, :]/scale_factor)
+    e = e*scale_factor
+    # debugging values
+    del_W = np.min(np.diff(W,axis=1), axis=0)
+    P_min =  np.min(P_mat, axis=(0,1))
+    hermitian_sym = np.max(np.abs(P_mat - P_mat), axis=(0,1))
+    eig_spread = []
+    for i in range(N):
+        V, D = np.linalg.eig(P_mat[:,:,i])
+        eig_spread.append(np.max(V)/np.min(V))
+
+    pi_max = np.max(pi_mat, axis=(0,1))
+    for i in range(N):
+        k_pow = np.abs(k_mat[:,:,i])
+
+    fig_debug, ax_debug = plt.subplots(4,2)
+    ax_debug[0,0].plot(P_min)
+    ax_debug[0,0].set_title("P_min: (real and positive)")
+    ax_debug[1,0].plot(hermitian_sym)
+    ax_debug[1,0].set_title("hermitian_sym: (near zero)")
+    ax_debug[0,1].plot(eig_spread)
+    ax_debug[0,1].set_title("eigen value spread (matrix condition number)")
+    ax_debug[1,1].plot(del_W)
+    ax_debug[1,1].set_title("Weight stalling")
+    ax_debug[2,0].plot(pi_max)
+    ax_debug[2,0].set_title("Max PI value")
+    ax_debug[2,1].plot(k_pow)
+    ax_debug[2,1].set_title("k power")
+    ax_debug[3,0].plot(denom_mat.squeeze())
+    ax_debug[3,0].plot(mu*np.ones_like(denom_mat.squeeze()),"r--")
+    ax_debug[3,0].set_ylim(-1, np.round(3*mu))
+    ax_debug[3,0].set_title("denominator value")
+
+    ax_debug[3,1].plot(denom_mat.squeeze()-mu)
+    ax_debug[3,1].set_ylim(-0.1, 0.1)
+    ax_debug[3,1].set_title("denominator delta")
+    print(f"Minimum denominator value and delta: {np.min(denom_mat)}; {np.min(denom_mat.squeeze()-mu)}")
+
+
+
     print(f"error mean: {np.mean(np.real(e))} (real), {np.mean(np.imag(e))} (imag)")
 
-    plt.figure()
-    plt.plot(np.real(x[0,:]),"b-")
-    plt.plot(np.imag(x[0,:]),"r-")
-    plt.plot(np.real(e),"b--")
-    plt.plot(np.imag(e),"r--")
+    fig, ax = plt.subplots(2, 1)
+    ax[0].plot(np.real(x[0,:]),"b-")
+    ax[0].plot(np.imag(x[0,:]),"r-")
+    ax[1].plot(np.real(e),"b--")
+    ax[1].plot(np.imag(e),"r--")
     ylim = np.max(np.abs(x))
-    plt.ylim((-ylim, ylim))
+    ax[0].grid(True)
+    ax[1].grid(True)
+    ax[0].set_ylim((-ylim, ylim))
+    ax[1].set_ylim((-ylim, ylim))
 
     plt.figure()
     plt.plot(np.real(W[0, :]), "b-")

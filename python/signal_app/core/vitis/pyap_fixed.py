@@ -46,18 +46,30 @@ class ap_fixed:
 
     @staticmethod
     def _parse_args(W, I, val, mode, overflow, template):
+        # 1. Explicit template keyword argument: ap_fixed(val, template=t) or ap_fixed(template=t)
         if template is not None:
             val_data = W if val is DEFAULT_MARKER else val
             return int(template.W), int(template.I), val_data, template.mode, template.overflow
 
+        # 2. W is an ap_fixed or ap_complex instance (or template object with .W and .I)
         if hasattr(W, 'W') and hasattr(W, 'I'):
             t = W
-            val_data = I if val is DEFAULT_MARKER else val
+            if val is not DEFAULT_MARKER:
+                # ap_fixed(t, dummy_I, val_data)
+                val_data = val
+            elif I is not DEFAULT_MARKER and not isinstance(I, (int, np.integer)):
+                # ap_fixed(t, val_data) where val_data was passed positionally as 2nd arg
+                val_data = I
+            else:
+                # ap_complex(val_obj) where W is the ap_complex/ap_fixed object itself
+                val_data = W
             return int(t.W), int(t.I), val_data, t.mode, t.overflow
 
+        # 3. W is non-integer data passed as 1st positional arg: ap_fixed(np_array)
         if not isinstance(W, (int, np.integer)):
             return 16, 4, W, mode, overflow
 
+        # 4. Standard positional initialization: ap_fixed(W=16, I=4, val=val_data)
         val_data = 0.0 if val is DEFAULT_MARKER else val
         return int(W), int(I), val_data, mode, overflow
 
@@ -344,6 +356,10 @@ class ap_fixed:
         squeezed_val = self.to_float().squeeze(axis=axis)
         return ap_fixed(template=self, val=squeezed_val)
 
+    def __array__(self, dtype=None):
+        """NumPy array protocol method enabling np.asarray(ap_fixed_obj)."""
+        return np.asarray(self.to_float(), dtype=dtype)
+
 
 @implements(np.vdot)
 def vdot(a, b):
@@ -365,11 +381,23 @@ class ap_complex:
         self.W, self.I, val_data, self.mode, self.overflow = ap_fixed._parse_args(
             W, I, val, mode, overflow, template
         )
-        val_arr = np.zeros((), dtype=np.complex128) if val_data is DEFAULT_MARKER else np.asarray(val_data, dtype=np.complex128)
         self._orig_val = val_data
+
+        if val_data is DEFAULT_MARKER:
+            val_arr = np.zeros((), dtype=np.complex128)
+        elif hasattr(val_data, 'to_complex'):
+            val_arr = val_data.to_complex()
+        elif hasattr(val_data, 'to_float'):
+            val_arr = val_data.to_float().astype(np.complex128)
+        else:
+            val_arr = np.asarray(val_data, dtype=np.complex128)
 
         self.real = ap_fixed(self.W, self.I, val_arr.real, mode=self.mode, overflow=self.overflow)
         self.imag = ap_fixed(self.W, self.I, val_arr.imag, mode=self.mode, overflow=self.overflow)
+
+    def __array__(self, dtype=None):
+        """NumPy array protocol method enabling np.asarray(ap_complex_obj)."""
+        return np.asarray(self.to_complex(), dtype=dtype)
 
     def __getitem__(self, key) -> 'ap_complex':
         val_slice = self.to_complex()[key]
@@ -401,9 +429,15 @@ class ap_complex:
         return {'real': self.real.raw(), 'imag': self.imag.raw()}
 
     def _update_val(self, val):
-        val_arr = val.to_complex() if isinstance(val, ap_complex) else np.asarray(val, dtype=np.complex128)
-        self.real = ap_fixed(self.W, self.I, val_arr.real, self.mode, self.overflow)
-        self.imag = ap_fixed(self.W, self.I, val_arr.imag, self.mode, self.overflow)
+        if hasattr(val, 'to_complex'):
+            val_arr = val.to_complex()
+        elif hasattr(val, 'to_float'):
+            val_arr = val.to_float().astype(np.complex128)
+        else:
+            val_arr = np.asarray(val, dtype=np.complex128)
+
+        self.real = ap_fixed(self.W, self.I, val_arr.real, mode=self.mode, overflow=self.overflow)
+        self.imag = ap_fixed(self.W, self.I, val_arr.imag, mode=self.mode, overflow=self.overflow)
 
     def assign(self, val) -> 'ap_complex':
         self._orig_val = val
