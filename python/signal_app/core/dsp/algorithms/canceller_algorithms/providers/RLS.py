@@ -111,8 +111,9 @@ class RLS:
             # 5. Weight vector update
             W += k * np.conj(e[i])
 
-            # 6. Inverse covariance matrix update (Woodbury identity)
-            P = (P - k @ H(pi)) / mu
+            # hermitian averaging for symmetry preservation
+            guts = (P - k @ H(pi))
+            P = (1/mu) * (guts / 2)
 
             # 7. Record current updated weights
             W_out[:, i] = W.squeeze()
